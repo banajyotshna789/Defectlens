@@ -1,0 +1,9 @@
+data/
+runs/
+mlruns/
+*.pt
+*.pth
+*.ckpt
+__pycache__/
+.ipynb_checkpoints/
+.venv/

@@ -1,0 +1,216 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx,booktabs,amsmath,amssymb,hyperref,xcolor,caption,subcaption}
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+% include a figure/table only if the file exists, so the report compiles at any stage
+\newcommand{\maybefig}[2]{\IfFileExists{#1}{\includegraphics[width=#2]{#1}}{\fbox{\parbox{0.6\linewidth}{\centering missing: \texttt{\detokenize{#1}}}}}}
+\newcommand{\maybetab}[1]{\IfFileExists{#1}{\input{#1}}{\fbox{missing: \texttt{\detokenize{#1}}}}}
+
+\title{CSCI-B 657 Project 3\\CNN vs.\ Transformer for Steel Surface Defect Detection:\\Faster R-CNN and DETR on NEU-DET}
+\author{Banajyotshna Devi}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We compare a CNN-based detector (Faster R-CNN with a ResNet-50 + FPN backbone) and a
+Transformer-based detector (DETR with a ResNet-50 backbone and a transformer
+encoder--decoder) on object detection of six types of steel surface defects (NEU-DET).
+Both models share the same backbone, input resolution, data split, augmentation and training
+budget, so the comparison isolates the detection architecture: anchor-based region proposals
+with NMS versus set prediction with learned object queries and Hungarian matching.
+We report accuracy (COCO mAP, per-class AP, IoU), efficiency (parameters, FLOPs, latency,
+training time) and representation ability (Grad-CAM, attention maps, failure cases).
+\todo{one sentence with the main result, e.g.\ which model is more accurate and which is faster.}
+\end{abstract}
+
+%=====================================================================
+\section{Problem and Dataset}
+\textbf{Task.} Object detection: for each image, predict a set of bounding boxes, a class label
+for each box, and a confidence score. This is harder than classification (no location
+information) and easier than segmentation (no shape information).
+
+\textbf{Dataset.} NEU-DET contains 1,800 grayscale $200\times200$ images of hot-rolled steel
+strip surfaces, 300 per class, with bounding-box annotations for six defect types:
+crazing, inclusion, patches, pitted surface, rolled-in scale and scratches. It is challenging
+because defects have low contrast against a textured background, many are thin or small
+(crazing, scratches), boundaries are ambiguous, and an image may contain several instances.
+We use a class-stratified 70/15/15 split (1,260 / 270 / 270 images; seed 42). The validation
+split selects the best checkpoint; all reported numbers are on the held-out test split.
+\todo{check the image/box counts printed by prepare\_data.py and update if different.}
+
+%=====================================================================
+\section{Models}
+Both models start from COCO-pretrained weights and have their classification layers
+replaced for 6 defect classes. Images are resized to $640\times640$ for both.
+
+\subsection{CNN-based: Faster R-CNN with ResNet-50 + FPN}
+Faster R-CNN \cite{ren2016faster} is a two-stage detector. It solved the main bottleneck of
+R-CNN and Fast R-CNN, the slow, non-learned Selective Search, by learning region proposals
+with a Region Proposal Network that shares convolutional features with the detector.
+
+\begin{enumerate}
+\item \textbf{Backbone (ResNet-50).} A $7\times7$ stride-2 convolution and max-pooling, followed by
+four stages of bottleneck residual blocks (3, 4, 6, 3 blocks; $1\times1$--$3\times3$--$1\times1$
+convolutions with identity shortcuts). The stages output feature maps C2--C5 with 256, 512, 1024 and
+2048 channels at strides 4, 8, 16 and 32. Batch-norm statistics are frozen, and the stem and first stage
+are not fine-tuned.
+\item \textbf{Feature Pyramid Network (FPN).} $1\times1$ lateral convolutions project C2--C5 to 256
+channels; a top-down path upsamples coarser maps and adds them to finer ones, and a $3\times3$
+convolution smooths each sum. This gives P2--P5 (plus P6 by max-pooling), so that small defects are
+detected on high-resolution maps with strong semantics.
+\item \textbf{Region Proposal Network (RPN).} A $3\times3$ convolution slides over every pyramid
+level, followed by two sibling $1\times1$ convolutions: an \emph{objectness} score and 4 box-regression
+offsets for each of $k=3$ \emph{anchors} per location (aspect ratios 0.5, 1, 2; one anchor scale per
+level, 32--512 px). The anchors are hand-designed and fixed; the network learns offsets relative to them.
+Proposals are filtered by NMS (IoU 0.7), keeping 2,000 (training) / 1,000 (test) regions.
+\item \textbf{RoI head.} Multi-scale \emph{RoIAlign} assigns each proposal to a pyramid level by its
+size and bilinearly samples a fixed $7\times7\times256$ feature (unlike RoI pooling, without rounding).
+Two fully connected layers (1024-d) feed a classifier over $C+1=7$ classes (6 defects + background)
+and a class-specific box regressor.
+\item \textbf{Loss and post-processing.} RPN: binary cross-entropy (objectness) + smooth-$L_1$
+(boxes); head: cross-entropy + smooth-$L_1$. At test time, per-class NMS (IoU 0.5) removes duplicates.
+\end{enumerate}
+\textbf{Training:} SGD, momentum 0.9, learning rate 0.01, weight decay $10^{-4}$.
+
+\subsection{Transformer-based: DETR}
+DETR \cite{carion2020end} treats detection as \emph{direct set prediction}. It removes two
+hand-designed components that every CNN detector above depends on: anchors and NMS.
+
+\begin{enumerate}
+\item \textbf{Backbone.} The same ResNet-50, but only the last stage C5 is used
+($2048$ channels, stride 32, i.e.\ a $20\times20$ map for a $640\times640$ input).
+\item \textbf{Input projection and positional encoding.} A $1\times1$ convolution reduces C5 to
+$d=256$ channels; the map is flattened into $HW=400$ tokens. Because attention is
+permutation-invariant, fixed 2-D sine positional encodings are added in every attention layer.
+\item \textbf{Transformer encoder (6 layers).} Each layer has multi-head self-attention (8 heads)
+and a feed-forward network (2048 hidden units), with residual connections and layer norm.
+Every token attends to every other token, so each feature has a \emph{global receptive field}
+from the first layer, whereas a CNN builds context only gradually through stacked local convolutions.
+\item \textbf{Transformer decoder (6 layers) with object queries.} $N=100$ learned embeddings
+(\emph{object queries}) are decoded in parallel. In each layer, the queries attend to each other
+(self-attention, which lets them avoid duplicate predictions) and to the encoder output
+(cross-attention, which lets each query look at the image region it is responsible for).
+\item \textbf{Prediction heads.} For each query, a linear layer predicts $C+1$ class scores
+(the extra class is ``no object'' $\varnothing$) and a 3-layer MLP predicts a normalised box
+$(c_x, c_y, w, h)$. Heads are shared across decoder layers, and auxiliary losses are applied after each layer.
+\item \textbf{Set-prediction loss.} The Hungarian algorithm finds the one-to-one assignment
+$\hat\sigma$ between the $N$ predictions and the ground-truth objects (padded with $\varnothing$)
+that minimises the matching cost
+$\mathcal{L}_\text{match} = -\hat p_{\sigma(i)}(c_i) + \lambda_{L1}\lVert b_i-\hat b_{\sigma(i)}\rVert_1
++ \lambda_\text{giou}\mathcal{L}_\text{GIoU}(b_i,\hat b_{\sigma(i)})$ with $\lambda_{L1}=5$, $\lambda_\text{giou}=2$.
+The loss is cross-entropy on the classes (down-weighting $\varnothing$ by 0.1) plus $L_1$ and generalised-IoU
+losses on the matched boxes only. Because each object is matched to exactly one query,
+\textbf{no NMS is needed}.
+\end{enumerate}
+\textbf{Training:} AdamW, learning rate $10^{-4}$ (backbone $10^{-5}$), weight decay $10^{-4}$,
+gradient clipping 0.1.
+
+\subsection{Key architectural differences}
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+ & Faster R-CNN (CNN) & DETR (Transformer) \\ \midrule
+Context & local, grows with depth & global from the first encoder layer \\
+Features used & multi-scale (FPN, strides 4--32) & single scale (stride 32) \\
+Candidate boxes & anchors $\to$ RPN proposals & 100 learned object queries \\
+Label assignment & IoU with anchors (many-to-one) & Hungarian matching (one-to-one) \\
+Duplicate removal & NMS & none (set loss) \\
+Inductive bias & locality, translation equivariance & minimal; learned from data \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{Experimental Setup}
+Same for both models: train/val/test split, $640\times640$ input, random horizontal and vertical
+flips, batch size 8, \todo{N} epochs, 1-epoch linear warm-up followed by cosine decay,
+mixed precision, single \todo{GPU model}. The checkpoint with the best validation mAP is evaluated on the test set.
+
+\textbf{Metrics.} Intersection over Union,
+$\text{IoU}(A,B)=\frac{|A\cap B|}{|A\cup B|}$, decides whether a detection matches a
+ground-truth box. A detection is a true positive if its IoU with an unmatched ground-truth box of the same
+class is above a threshold. AP is the area under the precision--recall curve; we report the COCO mAP averaged over IoU
+thresholds $0.50{:}0.05{:}0.95$, mAP@0.5, mAP@0.75, AP on small objects, per-class AP, and the mean IoU of
+matched boxes. Efficiency is measured with batch size 1 on the same GPU.
+
+%=====================================================================
+\section{Results}
+
+\subsection{Detection performance}
+\begin{table}[h]\centering\caption{Test-set accuracy.}\label{tab:acc}
+\maybetab{tables/accuracy.tex}\end{table}
+
+\begin{table}[h]\centering\caption{Per-class AP@0.5 on the test set.}\label{tab:cls}
+\maybetab{tables/per_class.tex}\end{table}
+
+\todo{Discuss: which model has the higher mAP, and is the gap bigger at mAP@0.75 (localisation quality)?
+Which classes are hardest for each model? Crazing and rolled-in scale are typically hardest, because of
+fine texture and low contrast.
+Expected pattern to check: DETR is weaker on small or thin defects, because it only uses the stride-32 feature map
+and has no FPN; it may do well on large, spread-out defects (patches, inclusion) thanks to global context.}
+
+\begin{figure}[h]\centering\maybefig{figures/curves.png}{0.9\linewidth}
+\caption{Training loss and validation mAP. DETR typically converges more slowly.}\label{fig:curves}\end{figure}
+
+\begin{figure}[h]\centering\maybefig{figures/predictions.png}{0.75\linewidth}
+\caption{Ground truth (green) and predictions with score $\ge 0.5$ on one test image per class.}\label{fig:pred}\end{figure}
+
+\subsection{Efficiency}
+\begin{table}[h]\centering\caption{Model size and speed (batch size 1, same GPU).}\label{tab:eff}
+\maybetab{tables/efficiency.tex}\end{table}
+
+\todo{Discuss: the parameter counts are similar (about 41M each), so the differences come from the computation pattern.
+Faster R-CNN's cost comes from the high-resolution FPN maps and per-RoI heads; DETR's from attention over
+$HW$ tokens ($O((HW)^2)$ in the encoder). Compare FPS and training time to reach good mAP.}
+
+\subsection{Representation ability}
+\begin{figure}[h]\centering\maybefig{figures/gradcam.png}{0.6\linewidth}
+\caption{Grad-CAM on ResNet-50 layer4 for the most confident detection.}\label{fig:cam}\end{figure}
+
+\begin{figure}[h]\centering\maybefig{figures/detr_attention.png}{0.42\linewidth}
+\caption{DETR cross-attention (last decoder layer, mean over heads) of the most confident object query.}\label{fig:att}\end{figure}
+
+\todo{Discuss: does the CNN focus on local texture at the defect, while DETR's query attends to the defect's
+extremities or boundaries, as observed in the DETR paper? Is either model distracted by background texture?}
+
+\subsection{Additional experiments (optional)}
+\begin{figure}[h]\centering\maybefig{figures/data_fraction.png}{0.45\linewidth}
+\caption{Test mAP when training on 25\%, 50\% and 100\% of the training set.}\label{fig:frac}\end{figure}
+\todo{Transformers have weaker inductive biases and usually need more data. Does DETR degrade faster
+than Faster R-CNN with less data? If you ran the ImageNet-only runs, compare them with the COCO-pretrained ones.}
+
+%=====================================================================
+\section{Failure Cases}
+\begin{figure}[h]\centering
+\maybefig{figures/failures_faster_rcnn.png}{\linewidth}\\[4pt]
+\maybefig{figures/failures_detr.png}{\linewidth}
+\caption{Missed defects (green = ground truth, red = prediction with score $\ge0.5$).}\label{fig:fail}\end{figure}
+\todo{Describe the typical failures: thin scratches, faint crazing, several adjacent defects merged into one
+box (or one defect split into several), and ambiguous ground-truth extents.}
+
+%=====================================================================
+\section{Discussion: what problem did each model solve?}
+\begin{itemize}
+\item \textbf{R-CNN $\to$ Fast R-CNN:} R-CNN ran a CNN on each of about 2,000 warped proposals. Fast R-CNN runs the CNN once
+and pools features per region (RoI pooling).
+\item \textbf{Fast $\to$ Faster R-CNN:} replaces the fixed Selective Search with a learned RPN that shares features,
+which removes the last slow, non-learned step.
+\item \textbf{YOLO:} turns detection into a single regression pass for real-time speed, at some cost in localisation.
+\item \textbf{DETR:} removes anchors and NMS by framing detection as set prediction with attention and
+Hungarian matching. The trade-offs are slow convergence and weaker small-object detection, which Deformable DETR addresses.
+\end{itemize}
+\todo{Conclude: which model you would deploy for steel inspection, and why (accuracy on small defects
+vs.\ simplicity and speed).}
+
+%=====================================================================
+\begin{thebibliography}{9}
+\bibitem{ren2016faster} S.~Ren, K.~He, R.~Girshick, J.~Sun. Faster R-CNN: Towards real-time object detection with region proposal networks. \emph{IEEE TPAMI}, 39(6):1137--1149, 2017.
+\bibitem{carion2020end} N.~Carion, F.~Massa, G.~Synnaeve, N.~Usunier, A.~Kirillov, S.~Zagoruyko. End-to-end object detection with transformers. \emph{ECCV}, 2020.
+\bibitem{he2016resnet} K.~He, X.~Zhang, S.~Ren, J.~Sun. Deep residual learning for image recognition. \emph{CVPR}, 2016.
+\bibitem{lin2017fpn} T.-Y.~Lin, P.~Doll\'ar, R.~Girshick, K.~He, B.~Hariharan, S.~Belongie. Feature pyramid networks for object detection. \emph{CVPR}, 2017.
+\bibitem{he2020neu} Y.~He, K.~Song, Q.~Meng, Y.~Yan. An end-to-end steel surface defect detection approach via fusing multiple hierarchical features. \emph{IEEE Trans.\ Instrumentation and Measurement}, 69(4):1493--1504, 2020.
+\bibitem{zhu2021deformable} X.~Zhu, W.~Su, L.~Lu, B.~Li, X.~Wang, J.~Dai. Deformable DETR: Deformable transformers for end-to-end object detection. \emph{ICLR}, 2021.
+\end{thebibliography}
+\end{document}

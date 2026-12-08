@@ -1,0 +1,11 @@
+torch>=2.1
+torchvision>=0.16
+transformers>=4.40
+timm>=0.9
+scipy
+pycocotools
+matplotlib
+pandas
+tabulate
+Pillow
+mlflow          # optional: experiment tracking (local now, Azure ML later)
